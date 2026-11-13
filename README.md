@@ -10,13 +10,13 @@ bench before extending the bridge.
 ## Build and flash
 
 GitHub Actions builds the firmware with ESP-IDF 5.5.3 and uploads an
-`esc-ble-bridge-esp32c3` artifact. Extract `esc-ble-bridge.bin` and flash the
+`esc-ble-bridge-esp32c3` artifact. Extract `esc-ble-bridge-merged.bin` and flash the
 merged image at address `0x0` using Espressif's browser-based serial flasher
 in Chrome or Edge. Connect the Super Mini over USB for the first test.
 
 To build with ESP-IDF already installed, run
 `idf.py set-target esp32c3` followed by
-`idf.py build merge-bin -o build/esc-ble-bridge.bin`.
+`idf.py build merge-bin -o esc-ble-bridge-merged.bin`.
 
 ## UART wiring
 
