@@ -1,0 +1,13 @@
+menu "ESC BLE bridge"
+
+config BRIDGE_UART_TX_GPIO
+    int "UART TX GPIO"
+    range 0 21
+    default 4
+
+config BRIDGE_UART_RX_GPIO
+    int "UART RX GPIO"
+    range 0 21
+    default 5
+
+endmenu
