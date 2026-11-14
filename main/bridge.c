@@ -15,7 +15,7 @@
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
-#include "read_request.h"
+#include "esc_protocol.h"
 
 #define ESC_UART UART_NUM_1
 #define DEVICE_NAME "ESC Bridge"
@@ -31,7 +31,8 @@ static uint8_t address_type;
 static uint16_t notify_handle;
 // Only the host task modifies the subscription. Upper bits distinguish reconnects.
 static atomic_uint subscription = BLE_HS_CONN_HANDLE_NONE;
-static uint8_t request[ESC_READ_REQUEST_SIZE];
+static uint8_t request[ESC_FRAME_MAX];
+static size_t request_expected;
 static size_t request_size;
 static int64_t last_write_us;
 
@@ -64,17 +65,30 @@ static int receive_write(uint16_t conn, uint16_t attr,
                 return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
             }
             request[request_size++] = byte;
-            if (request_size == 3 && (request[1] != 0 || request[2] != 6)) {
-                request_size = 0;
-                return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
-            }
-            if (request_size == sizeof(request)) {
-                request_size = 0;
-                if (!esc_prepare_read_request(request)) {
+            if (request_size == 3) {
+                request_expected = esc_read_be16(request + 1) + 5u;
+                if (request_expected < 10 || request_expected > sizeof(request)) {
+                    request_size = 0;
                     return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
                 }
-                if (uart_write_bytes(ESC_UART, request, sizeof(request)) != sizeof(request)) {
+            }
+            if (request_size >= 3 && request_size == request_expected) {
+                size_t size = request_size;
+                request_size = 0;
+                if (!esc_prepare_request(request, size)) {
+                    ESP_LOGW(tag, "Rejected request (%u bytes)", (unsigned)size);
+                    return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
+                }
+                if (uart_write_bytes(ESC_UART, request, size) != (int)size) {
                     return BLE_ATT_ERR_UNLIKELY;
+                }
+                if (request[4] == 0x20) {
+                    ESP_LOGD(tag, "Firmware block %u", esc_read_be16(request + 5));
+                } else {
+                    uint16_t address = esc_read_be16(request + 5) ^ 0x8c2f;
+                    if (address != 0x1c00) {
+                        ESP_LOGI(tag, "Request command %02x register %04x", request[4] ^ 0x92, address);
+                    }
                 }
             }
         }
@@ -187,37 +201,84 @@ static void host_task(void *arg)
     nimble_port_freertos_deinit();
 }
 
+static bool notify_reply(unsigned session, const uint8_t *bytes, size_t size)
+{
+    uint16_t conn = (uint16_t)session;
+    for (size_t offset = 0; offset < size;) {
+        if (atomic_load(&subscription) != session) {
+            return false;
+        }
+        uint16_t mtu = ble_att_mtu(conn);
+        if (mtu < 23) {
+            return false;
+        }
+        size_t count = size - offset;
+        if (count > (size_t)(mtu - 3)) {
+            count = mtu - 3;
+        }
+        int rc;
+        unsigned retries = 0;
+        do {
+            if (atomic_load(&subscription) != session) {
+                return false;
+            }
+            struct os_mbuf *packet = ble_hs_mbuf_from_flat(bytes + offset, count);
+            rc = packet ? ble_gatts_notify_custom(conn, notify_handle, packet) : BLE_HS_ENOMEM;
+            if (rc != BLE_HS_ENOMEM && rc != BLE_HS_EBUSY) {
+                break;
+            }
+            vTaskDelay(1);
+        } while (++retries < 20);
+        if (rc != 0) {
+            ESP_LOGW(tag, "Notification failed: %d, frame bytes sent: %u", rc, (unsigned)offset);
+            return false;
+        }
+        offset += count;
+    }
+    return true;
+}
+
 static void uart_to_ble(void *arg)
 {
     (void)arg;
     uint8_t bytes[197];
+    uint8_t reply[ESC_FRAME_MAX];
+    size_t buffered = 0;
+    unsigned last_session = BLE_HS_CONN_HANDLE_NONE;
+
     for (;;) {
         unsigned session = atomic_load(&subscription);
-        uint16_t conn = (uint16_t)session;
-        size_t capacity = sizeof(bytes);
-        if (conn != BLE_HS_CONN_HANDLE_NONE) {
-            uint16_t mtu = ble_att_mtu(conn);
-            if (mtu >= 23 && (size_t)(mtu - 3) < capacity) {
-                capacity = mtu - 3;
-            }
+        int size = uart_read_bytes(ESC_UART, bytes, sizeof(bytes), pdMS_TO_TICKS(20));
+        if (session != last_session || size <= 0 || (uint16_t)session == BLE_HS_CONN_HANDLE_NONE) {
+            buffered = 0;
         }
-        int size = uart_read_bytes(ESC_UART, bytes, capacity, pdMS_TO_TICKS(10));
-        if (size <= 0 || conn == BLE_HS_CONN_HANDLE_NONE) {
+        last_session = session;
+        if ((uint16_t)session == BLE_HS_CONN_HANDLE_NONE ||
+            atomic_load(&subscription) != session) {
             continue;
         }
-        for (unsigned attempt = 0; attempt < 20; attempt++) {
-            if (atomic_load(&subscription) != session) {
-                break;
+        for (int index = 0; index < size; index++) {
+            uint8_t byte = bytes[index];
+            if (buffered == 0 && byte != 0xff && byte != 0xdd) {
+                continue;
             }
-            struct os_mbuf *packet = ble_hs_mbuf_from_flat(bytes, size);
-            int rc = packet ? ble_gatts_notify_custom(conn, notify_handle, packet) : BLE_HS_ENOMEM;
-            if (rc == BLE_HS_ENOMEM || rc == BLE_HS_EBUSY) {
-                vTaskDelay(1);
-            } else {
-                if (rc != 0) {
-                    ESP_LOGW(tag, "Notification failed: %d", rc);
+            reply[buffered++] = byte;
+            if (buffered < 3) {
+                continue;
+            }
+            size_t expected = reply[0] == 0xdd ? reply[2] : esc_read_be16(reply + 1) + 5u;
+            if (expected < 7 || expected > sizeof(reply)) {
+                buffered = 0;
+            } else if (buffered == expected) {
+                if (esc_reply_valid(reply, expected)) {
+                    notify_reply(session, reply, expected);
+                    if (expected > 32 && reply[0] == 0xff) {
+                        ESP_LOGI(tag, "ESC response: %u bytes", (unsigned)expected);
+                    }
+                } else {
+                    ESP_LOGW(tag, "Invalid UART response checksum (%u bytes)", (unsigned)expected);
                 }
-                break;
+                buffered = 0;
             }
         }
     }
@@ -233,7 +294,7 @@ void app_main(void)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    ESP_ERROR_CHECK(uart_driver_install(ESC_UART, 4096, 1024, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_driver_install(ESC_UART, 4096, 2048, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(ESC_UART, &config));
     ESP_ERROR_CHECK(uart_set_pin(ESC_UART, CONFIG_BRIDGE_UART_TX_GPIO,
                                 CONFIG_BRIDGE_UART_RX_GPIO,

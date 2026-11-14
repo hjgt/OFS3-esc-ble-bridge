@@ -1,11 +1,12 @@
 # ESC BLE Bridge
 
-Read-parameter prototype for the ESP32-C3 Super Mini. It exposes BLE service
+Parameter-read and firmware-update prototype for the ESP32-C3 Super Mini. It exposes BLE service
 `FFF0`, write characteristic `FFF2`, and notify characteristic `FFF1`. It
-forwards CRC-valid parameter reads and reports UART replies as notifications.
-Firmware updates and parameter writes are outside the scope of this prototype.
+forwards CRC-valid reads and supported update commands, and fragments UART replies
+into BLE notifications that fit the negotiated MTU.
+Parameter writes remain outside the scope of this prototype.
 Verify app discovery, connection, device information, and parameter reads on the
-bench before extending the bridge.
+bench. Full firmware upgrades still need end-to-end bench validation.
 
 ## Build and flash
 
