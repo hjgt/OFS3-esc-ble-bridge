@@ -110,7 +110,7 @@ static const struct ble_gatt_svc_def services[] = {
             {
                 .uuid = BLE_UUID16_DECLARE(0xfff2),
                 .access_cb = receive_write,
-                .flags = BLE_GATT_CHR_F_WRITE,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
             },
             {0},
         },
