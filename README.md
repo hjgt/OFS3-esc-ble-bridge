@@ -1,6 +1,6 @@
 # ESC BLE Bridge
 
-Parameter-read and firmware-update prototype for the ESP32-C3 Super Mini. It exposes BLE service
+Parameter-read and firmware-update for OMP OFS3 ESCs for the ESP32-C3 Super Mini. It exposes BLE service
 `FFF0`, write characteristic `FFF2`, and notify characteristic `FFF1`. It
 forwards CRC-valid reads and supported update commands, and fragments UART replies
 into BLE notifications that fit the negotiated MTU.
